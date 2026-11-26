@@ -6,42 +6,93 @@ Hoàn thành các TODO để đạt đủ 12 tiêu chí trong README.md, rồi k
 
 Bản khung này chạy được (uvicorn app.main:app) nhưng chưa đạt tiêu chí nào.
 """
+import json
 import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from .auth import verify_api_key
+from .config import settings
+from .cost_guard import record_cost, check_budget
+from .rate_limiter import check_rate_limit
+from .redis_client import close_redis, redis_healthy
 from utils.mock_llm import ask as llm_ask
 
-# TODO (tiêu chí 10 — Structured logging):
-#   Mỗi dòng log của app phải là 1 JSON object hợp lệ, vd
-#   {"ts": "...", "lvl": "INFO", "event": "request", "path": "/ask", "status": 200, "ms": 12.3}
-#   Gợi ý: tự viết logging.Formatter dùng json.dumps.
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        return json.dumps({
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+            "level": record.levelname,
+            "event": getattr(record, "event", "log"),
+            "message": record.getMessage(),
+            "process": record.process,
+        }, ensure_ascii=False)
 
-app = FastAPI(title="Production AI Agent")
+
+handler = logging.StreamHandler()
+handler.setFormatter(JsonFormatter())
+logger = logging.getLogger("agent")
+logger.handlers.clear()
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
+@asynccontextmanager
+async def lifespan(app):
+    logger.info("application started", extra={"event": "startup"})
+    yield
+    close_redis()
+    logger.info("application stopped", extra={"event": "shutdown"})
+
+
+app = FastAPI(title="Production AI Agent", lifespan=lifespan)
 
 
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
 
 
-# TODO (tiêu chí 4): GET /health — liveness: luôn trả 200 khi process còn chạy
-#                    (kể cả khi Redis chưa kết nối được)
-# TODO (tiêu chí 5): GET /ready  — readiness: 200 khi sẵn sàng, 503 khi Redis không kết nối được
+@app.middleware("http")
+async def request_logging(request: Request, call_next):
+    started = time.perf_counter()
+    request_id = request.headers.get("X-Request-ID", uuid.uuid4().hex)
+    try:
+        response = await call_next(request)
+        logger.info(
+            "request completed",
+            extra={"event": "request", "request_id": request_id,
+                   "method": request.method, "route": request.url.path,
+                   "status": response.status_code,
+                   "latency_ms": round((time.perf_counter() - started) * 1000, 2)},
+        )
+        response.headers["X-Request-ID"] = request_id
+        return response
+    except Exception as exc:
+        logger.error("request failed", extra={"event": "error", "request_id": request_id,
+                                              "error_type": type(exc).__name__})
+        raise
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    if not redis_healthy():
+        raise HTTPException(status_code=503, detail="Redis unavailable")
+    return {"ready": True}
 
 
 @app.post("/ask")
-def ask(body: AskRequest):
-    # TODO (tiêu chí 6): bắt buộc header X-API-Key → thêm Depends(verify_api_key)
-    # TODO (tiêu chí 7): check_rate_limit(...) → 429 khi vượt giới hạn
-    # TODO (tiêu chí 8): check_budget() trước khi gọi LLM, record_cost(...) sau khi gọi → 402 khi hết budget
+def ask(body: AskRequest, api_key: str = Depends(verify_api_key)):
+    check_rate_limit(api_key)
+    check_budget()
     answer = llm_ask(body.question)
+    record_cost(len(body.question.split()), len(answer.split()))
     return {"question": body.question, "answer": answer}
-
-
-# TODO (tiêu chí 11 — Graceful shutdown):
-#   Khi nhận SIGTERM: ngừng nhận request mới, xử lý xong request đang chạy rồi thoát (exit code 0).
-#   Gợi ý: dùng lifespan của FastAPI để dọn dẹp. Nếu tự đăng ký signal handler cho SIGTERM thì
-#   phải gọi lại handler cũ của uvicorn, nếu không process sẽ không bao giờ tắt.
